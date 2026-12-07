@@ -1,1 +1,6 @@
-{"team": "", "engine": "", "opt": "", "set": ""}
+{
+  "team": "2A202603555",
+  "engine": "pg-vchordrq",
+  "opt": "lists=600",
+  "set": "epsilon=1,probes=20"
+}
