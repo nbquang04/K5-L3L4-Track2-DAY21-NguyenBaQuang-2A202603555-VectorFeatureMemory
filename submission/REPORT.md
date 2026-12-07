@@ -4,7 +4,7 @@ Nguyễn Bá Quang · MSSV **2A202603555** · team **2A202603555**. Đo ngày 07
 
 Máy: AMD Ryzen 5 5600H, 6 lõi vật lý/12 luồng, RAM 15,4 GiB; Windows 11 Home Single Language 10.0.26300, Python 3.12.10, Docker Desktop (VM 12 CPU, khoảng 7,46 GiB RAM). Dùng `compose.yaml`: mỗi engine ghim 4 CPU logic, RAM 3 GiB. PostgreSQL 18.3, pgvector 0.8.2, VectorChord 1.1.1, Qdrant 1.20.3. Các thông tin máy lấy từ `check_setup.py`, CIM và `docker info`; đây là metadata môi trường, không phải kết quả benchmark.
 
-**Phương pháp và giới hạn:** chạy tuần tự CLI gốc, giữ nguyên 14 tệp frozen; mọi bảng dưới lấy từ CSV/JSON do `lab.py` sinh, số dòng tính cả header. `PGHOSTADDR=127.0.0.1` xử lý kết nối localhost/IPv6 trên Windows. Có 9 container p143 của dự án khác vẫn chạy vì chưa được phép tạm dừng: số đo chịu nhiễu, không đại diện máy độc lập. Docker dùng cgroup v1, trong khi lab đọc cgroup v2 nên `server_cores`/`throttled_pct` trống; không suy diễn rằng CPU rảnh hay không throttling. Dữ liệu mô phỏng ở máy cục bộ, không commit `data/`, ZIP, venv hay bí mật.
+**Phương pháp và giới hạn:** chạy tuần tự CLI gốc, giữ nguyên 14 tệp frozen; mọi bảng dưới lấy từ CSV/JSON do `lab.py` sinh, số dòng tính cả header. `PGHOSTADDR=127.0.0.1` xử lý kết nối localhost/IPv6 trên Windows. Các phép đo ban đầu và cả ba race diễn ra khi 9 container p143 của dự án khác còn chạy; đợt đối chứng bổ sung ở D tạm dừng chúng sau khi học viên cho phép. Không gộp hai điều kiện môi trường thành cùng một mẫu đo. Docker dùng cgroup v1, trong khi lab đọc cgroup v2 nên `server_cores`/`throttled_pct` trống; không suy diễn rằng CPU rảnh hay không throttling. Dữ liệu mô phỏng ở máy cục bộ, không commit `data/`, ZIP, venv hay bí mật.
 
 ## Phần A: ngân sách SLO
 
@@ -56,7 +56,7 @@ VectorChord build nhanh hơn HNSW **5.88×**, nhưng size **394.4 so với 371.1
 
 Biểu đồ Pareto chỉ gồm baseline 8 client để cùng mức đồng thời; các điểm tinh chỉnh 16 client được giữ trong CSV và phân tích riêng. Không gộp chúng thành một frontier rồi gọi chung là 8 client.
 
-**B2. Ba lần cùng điểm `pg-vchordrq epsilon=1,probes=20`**, cùng index, `--opt=lists=600`; bảng lấy ba lượt lặp cuối, không chọn lọc lượt nhanh nhất.
+**B2. Ba lần cùng điểm `pg-vchordrq epsilon=1,probes=20`**, cùng index, `--opt=lists=600`; bảng lấy ba lượt lặp trước race (sweep.csv L41–L43), không chọn lọc lượt nhanh nhất. Đợt đối chứng tắt p143 được trình bày riêng ở D.
 
 | lần | client | recall | QPS | p99 ms | sweep.csv |
 | --- | --- | --- | --- | --- | --- |
@@ -186,6 +186,18 @@ Năm lý do gắn với A–C:
 3. B2 ghi spread QPS **235.1**, nên không hứa thứ hạng từ một lượt nhanh. SLO race phải đánh giá riêng, không suy từ sweep read-only dù cùng 16 client.
 4. PaySim HNSW mặc định/ef40 có catch **0.886** (`results/fraud.csv:L24`), cho thấy phải kiểm chất lượng nghiệp vụ bên cạnh recall. Đây là engine trên bảng PaySim riêng, không phải catch của `pg-vchordrq` trên Cohere.
 5. Chi nhánh ~1% ở RLS có fill **0.045** (`results/branch.csv:L34`), nên dù race không đo tenant leak, triển khai vẫn cần RLS/iterative hoặc exact trong branch và bộ CI ở C4.
+
+**Đối chứng khi tạm dừng p143 (bổ sung sau khi học viên cho phép).** Từ 18:13:25 đến 18:16:36 ICT, chỉ hai container lab chạy. Giữ CPU/RAM theo compose, build mới cùng `lists=600`, ba sweep read-only với 16 client và `epsilon=1,probes=20`, rồi churn 60 giây. Đây là index mới cùng tham số, không phải cùng một instance index của B2. Các phép đo ban đầu và ba race không thay đổi.
+
+| lượt | recall | QPS | p99 ms | sweep.csv |
+|---|---|---|---|---|
+| 1 | 0.9236 | 1629.9 | 39.19 | L44 |
+| 2 | 0.9236 | 1874.2 | 26.56 | L45 |
+| 3 | 0.9236 | 1895.0 | 28.38 | L46 |
+
+Churn không có tải p143: **1896.8 QPS**, p99 **28.57 ms**, recall sống **0.9236**, insert lag p99 **0.142 s**, erasure lag p99 **0.136 s**, ghost **0**, errors **0**, write ratio **0.9958**; chưa đạt các tiêu chí: p99. Nguồn: [churn-pg-vchordrq-20261207-181636.json](../results/churn-pg-vchordrq-20261207-181636.json). Đánh giá dùng giá trị chưa làm tròn theo sáu ngưỡng của lab. Đây là **churn bổ sung, không phải race thứ tư**, không thay điểm race bằng điểm tập dượt.
+
+Ba sweep mới vẫn vượt 25 ms. Tắt p143 chưa đủ để bảo đảm SLO; khác biệt thời điểm, trạng thái host và rebuild còn là yếu tố nhiễu, nên không quy toàn bộ độ trễ trước đó cho p143. Đã bật lại đủ chín container vốn chạy, kiểm lại các healthcheck từng healthy đều trở lại healthy; không thay cấu hình hay dữ liệu p143.
 
 ## Phần E: memo kiến trúc cho hội đồng rủi ro
 
