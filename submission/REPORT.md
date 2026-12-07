@@ -1,203 +1,171 @@
-# Báo cáo Lab 21: tra giao dịch tương tự trong phê duyệt thẻ
+# Báo cáo Lab 21 - Vector Feature Memory
 
-Nguyễn Bá Quang · MSSV **2A202603555** · team **2A202603555**. Đo ngày 07/12/2026 (ICT).
+Nguyễn Bá Quang | MSSV/team **2A202603555** | 07/12/2026 ICT. [Bản PDF 5 trang](../output/pdf/REPORT.pdf).
 
-Máy: AMD Ryzen 5 5600H, 6 lõi vật lý/12 luồng, RAM 15,4 GiB; Windows 11 Home Single Language 10.0.26300, Python 3.12.10, Docker Desktop (VM 12 CPU, khoảng 7,46 GiB RAM). Dùng `compose.yaml`: mỗi engine ghim 4 CPU logic, RAM 3 GiB. PostgreSQL 18.3, pgvector 0.8.2, VectorChord 1.1.1, Qdrant 1.20.3. Các thông tin máy lấy từ `check_setup.py`, CIM và `docker info`; đây là metadata môi trường, không phải kết quả benchmark.
+Máy: Ryzen 5 5600H, 6 lõi/12 luồng, RAM 15,4 GiB; Windows 11, Python 3.12.10, Docker VM 12 CPU/7,46 GiB. `compose.yaml` ghim mỗi engine 4 CPU logic/3 GiB. PG 18.3, pgvector 0.8.2, VectorChord 1.1.1, Qdrant 1.20.3. Số dòng CSV tính cả header. Baseline và 3 race có tải p143; đối chứng tắt p143 tách riêng ở D. Cgroup v1 không cung cấp CPU counters mà lab đọc; ô trống không có nghĩa CPU=0. Dùng `PGHOSTADDR=127.0.0.1` khắc phục localhost/IPv6; giữ nguyên 14 file frozen.
 
-**Phương pháp và giới hạn:** chạy tuần tự CLI gốc, giữ nguyên 14 tệp frozen; mọi bảng dưới lấy từ CSV/JSON do `lab.py` sinh, số dòng tính cả header. `PGHOSTADDR=127.0.0.1` xử lý kết nối localhost/IPv6 trên Windows. Các phép đo ban đầu và cả ba race diễn ra khi 9 container p143 của dự án khác còn chạy; đợt đối chứng bổ sung ở D tạm dừng chúng sau khi học viên cho phép. Không gộp hai điều kiện môi trường thành cùng một mẫu đo. Docker dùng cgroup v1, trong khi lab đọc cgroup v2 nên `server_cores`/`throttled_pct` trống; không suy diễn rằng CPU rảnh hay không throttling. Dữ liệu mô phỏng ở máy cục bộ, không commit `data/`, ZIP, venv hay bí mật.
+## Phần A: ngân sách SLO và chuẩn bị dữ liệu
 
-## Phần A: ngân sách SLO
+**CP0 - kiểm độ trung thực.** `bank-prepare` chuẩn bị PaySim và sinh 200,000 giao dịch/chi nhánh. Đầu ra CLI nguyên gốc: [bank-prepare.json](../results/bank-prepare.json), khóa `branch.fidelity`. Fraud rate PaySim/sinh: **0.00296/0.00297**; tỷ lệ TRANSFER **0.1924/0.19**; KS log(amount) hợp lệ **0.0053**, gian lận **0.0324**. Đây là khớp các biên đã hiệu chỉnh, không chứng minh tính thực tế. Dữ liệu mô phỏng và venv không commit; PaySim CC-BY-SA-4.0.
 
-**A1. Ngân sách thiết kế (ước lượng, chưa đo end-to-end).**
+**A1. Ngân sách 100 ms (ước lượng thiết kế, chưa đo toàn luồng).**
 
-| Bước | Ngân sách ms | Lý do |
-|---|---:|---|
-| Mạng, gateway, xác thực | 15 | Đi/về và kiểm quyền |
-| Lấy feature có trước giao dịch | 15 | Tránh rò dữ liệu tương lai |
-| Rule engine | 10 | Luật nghiệp vụ bắt buộc |
-| Tra vector | 25 | SLO p99 của lab |
-| Chấm điểm model | 15 | Suy luận từ feature và hàng xóm |
-| Audit, trả kết quả | 10 | Ghi dấu vết và phản hồi |
-| Dự phòng | 10 | Jitter, hàng đợi, các bước phụ |
+| Mạng/quyền | Feature | Rule | Vector | Model | Audit/trả | Dự phòng |
+| --- | --- | --- | --- | --- | --- | --- |
+| 15 ms | 15 ms | 10 ms | 25 ms | 15 ms | 10 ms | 10 ms |
+| Đi/về, xác thực | Thông tin có trước | Luật nghiệp vụ | SLO p99 | Tính điểm | Lưu dấu vết | Jitter/hàng đợi |
 
-Tổng 100 ms. Trung bình che khuất các giao dịch bị chậm; p99 phản ánh đuôi ảnh hưởng tới timeout phê duyệt. Cộng các p99 thành phần không chứng minh p99 cả luồng: các bước có tương quan và sự kiện chậm không trùng nhau; cần trace và đo SLO end-to-end dưới tải open loop.
+Trung bình che đuôi gây timeout; p99 phản ánh giao dịch chậm. Cộng p99 thành phần không bảo đảm p99 toàn luồng vì tương quan và sự kiện đuôi khác nhau; cần trace end-to-end với tải đến độc lập.
 
-**A2. Exact PaySim.** p50 **14.125 ms**, p99 **21.467 ms**, recall 1.0, catch@1% 0.8915, AUC 0.9796 (`results/fraud.csv:L2`). Exact đang nằm trong ngân sách ở 1 client, nên ANN chưa bắt buộc chỉ vì độ trễ ở quy mô này. Quy mô bộ nhớ theo time split khoảng 70 nghìn hàng × 10 chiều (xem `lab.py:_fraud_data`; cutoff có thể giữ nhiều hơn 70% khi trùng giờ). Ước lượng tuyến tính thô dùng 70.000 hàng: ngưỡng 25 ms khoảng **81,520 hàng**; 100 triệu hàng khoảng **30,667 ms**. Đây là phép ngoại suy minh họa từ dòng exact, không phải phép đo hay ngưỡng phổ quát: cache, băng thông, chiều vector và concurrency làm quan hệ thay đổi. Muốn khẳng định quy mô bắt buộc ANN phải đo lại.
+**A2. Exact PaySim:** p50 **14.125 ms**, p99 **21.467 ms**, recall 1, catch@1% 0.8915 (`fraud.csv:L2`). Ở khoảng 70.000 hàng/10 chiều và 1 client, exact đã dưới 25 ms nên chưa bắt buộc ANN vì latency. Ngoại suy tuyến tính thô: ngưỡng 25 ms khoảng **81,520 hàng**; 100 triệu hàng khoảng **30,667 ms**. Đây là ước lượng từ dòng exact, không phải số đo: cache, I/O, chiều và concurrency làm đổi quan hệ.
 
-**A3. Đầu gối và Little.**
+**A3. Ramp HNSW, ef=40.** Nguồn `results/ramp.csv`.
 
-| client | QPS | mean ms | p99 ms | L=X×R | nguồn ramp.csv |
+| client | QPS | mean ms | p99 ms | L=X×R | CSV L |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 285.4 | 3.5 | 11.94 | 1.0 | L2 |
-| 2 | 625.9 | 3.19 | 10.22 | 2.0 | L3 |
-| 4 | 1345.8 | 2.97 | 9.49 | 4.0 | L4 |
-| 8 | 1236.2 | 6.47 | 21.07 | 8.0 | L5 |
-| 16 | 1126.1 | 14.22 | 62.2 | 16.01 | L6 |
-| 32 | 1380.0 | 23.22 | 89.78 | 32.04 | L7 |
-| 64 | 937.8 | 68.47 | 280.74 | 64.21 | L8 |
+| 1 | 285.4 | 3.5 | 11.94 | 1.0 | 2 |
+| 2 | 625.9 | 3.19 | 10.22 | 2.0 | 3 |
+| 4 | 1345.8 | 2.97 | 9.49 | 4.0 | 4 |
+| 8 | 1236.2 | 6.47 | 21.07 | 8.0 | 5 |
+| 16 | 1126.1 | 14.22 | 62.2 | 16.01 | 6 |
+| 32 | 1380.0 | 23.22 | 89.78 | 32.04 | 7 |
+| 64 | 937.8 | 68.47 | 280.74 | 64.21 | 8 |
 
-Vùng gối đầu tiên nằm quanh 4–8 client: thêm client không còn tăng QPS bền vững, nhưng tăng đuôi. QPS không đơn điệu do nhiễu; không khẳng định một điểm gối chính xác chỉ từ một ramp. L xấp xỉ `conc` xác nhận tính nhất quán của closed loop, không chứng minh khả năng chịu luồng đến độc lập. Điểm có QPS cao nhất trong các dòng p99 ≤25 ms là 4 client, 1345.8 QPS (`results/ramp.csv:L4`): tối thiểu `ceil(2000/1345.8)` = **2 replica**; vận hành ở 70% công suất thì **3 replica**, chưa tính N+1/HA. Các số này chỉ là sizing sơ bộ của read-only, không thay cho phép đo vừa ghi/xóa ở D. 16 client của race đã ở sau vùng gối HNSW trong ramp này.
+Gối đầu tiên khoảng 4-8 client; QPS không đơn điệu nên chưa xác định gối chính xác. L xấp xỉ client xác nhận closed loop, không chứng minh khả năng chịu open loop. Công suất đạt p99≤25 cao nhất là 1345.8 QPS: `ceil(2000/1345.8)` = **2 replica**; ở 70% tải: `ceil(2000/(0,7×1345.8))` = **3**, chưa tính N+1. Đây là sizing read-only. 16 client đã sau gối HNSW, chưa suy ra gối engine khác.
 
-![Tăng tải](../results/ramp.png)
+![Ramp HNSW](../results/ramp.png)
 
-## Phần B: index và đánh đổi
+## Phần B: index và chỉ số nghiệp vụ
 
-**B1. Điểm rẻ nhất đạt recall ≥0,90 trong sweep mặc định ban đầu** (8 client, `--opt=""`; không khẳng định tối ưu toàn cục). Thử nghiệm tinh chỉnh và build 600 cụm ở D dùng 16 client, không so ngang QPS với bảng này.
+**B1. Baseline 8 client, opt mặc định.** Điểm search nhỏ nhất đã đo đạt recall≥0,90 và errors=0; nguồn `results/sweep.csv`.
 
-| engine | build s | size MB | RAM MB | search | recall | QPS | p99 ms | sweep.csv |
+| engine | build s | size MB | RAM MB | search | recall | QPS | p99 ms | L |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| pg-hnsw | 118.8 | 371.1 | 865.9 | ef_search=20 | 0.904 | 1859.2 | 13.69 | L3 |
-| pg-vchordrq | 20.2 | 394.4 | 894.0 | probes=10 | 0.9063 | 1426.5 | 15.57 | L11 |
-| qd-int8 | 17.3 | 755.0 | 872.5 | ef=64 | 0.9478 | 609.2 | 33.52 | L17 |
+| pg-hnsw | 118.8 | 371.1 | 865.9 | ef_search=20 | 0.904 | 1859.2 | 13.69 | 3 |
+| pg-vchordrq | 20.2 | 394.4 | 894.0 | probes=10 | 0.9063 | 1426.5 | 15.57 | 11 |
+| qd-int8 | 17.3 | 755.0 | 872.5 | ef=64 | 0.9478 | 609.2 | 33.52 | 17 |
 
-VectorChord build nhanh hơn HNSW **5.88×**, nhưng size **394.4 so với 371.1 MB**: nén không tự động đồng nghĩa index nhỏ hơn; vector gốc vẫn cần cho rescoring và layout/storage khác nhau. `size_mb` của Postgres là index; Qdrant là dung lượng collection, không so ngang như cùng một đại lượng. `build_s` Qdrant chỉ là thời gian chờ optimizer sau upload; phải cộng `load_s` trong `results/state.json` để so tổng chuẩn bị. Điểm Qdrant ef32 có errors=8 (`sweep.csv:L16`), nên bảng chọn điểm đạt recall với errors=0; một điểm recall tốt nhưng lỗi không phải điểm vận hành hợp lệ. Tăng probes/ef tăng lượng ứng viên và recall, đồng thời tốn CPU/latency. `halfvec` chưa đo: payload tọa độ float16 có số byte bằng nửa float32, nhưng không được kết luận toàn index giảm một nửa hay QPS tăng bao nhiêu; lợi ích tiềm năng là giảm băng thông/cache, đổi lại sai số làm tròn. IVF-PQ là phần tùy chọn, không đo trong bài này.
+VectorChord build nhanh **5.88×**, nhưng index 394.4 > 371.1 MB: giữ vector gốc/rerank và cấu trúc lưu làm nén không tự động nhỏ hơn. Size PG là index, Qdrant là cả collection. Qdrant build_s chỉ là chờ optimizer; cộng load 24.5 s mới ra tổng chuẩn bị 41.8 s. Ef32 có 8 lỗi (`L16`), bị loại khỏi bảng. Halfvec chưa đo: tọa độ dùng nửa số byte, không suy ra toàn index/QPS giảm/tăng bao nhiêu. IVF-PQ là tùy chọn, chưa đo.
 
-![Đường cong recall–QPS](../results/pareto.png)
+**B2. Ba lượt cùng index lists=600, epsilon=1, probes=20; 16 client, trước race.**
 
-Biểu đồ Pareto chỉ gồm baseline 8 client để cùng mức đồng thời; các điểm tinh chỉnh 16 client được giữ trong CSV và phân tích riêng. Không gộp chúng thành một frontier rồi gọi chung là 8 client.
-
-**B2. Ba lần cùng điểm `pg-vchordrq epsilon=1,probes=20`**, cùng index, `--opt=lists=600`; bảng lấy ba lượt lặp trước race (sweep.csv L41–L43), không chọn lọc lượt nhanh nhất. Đợt đối chứng tắt p143 được trình bày riêng ở D.
-
-| lần | client | recall | QPS | p99 ms | sweep.csv |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 16 | 0.9202 | 2125.2 | 23.85 | L41 |
-| 2 | 16 | 0.9202 | 1890.1 | 26.85 | L42 |
-| 3 | 16 | 0.9202 | 2061.1 | 19.81 | L43 |
-
-QPS trung bình 2025.5, độ lệch chuẩn mẫu 121.5; khoảng min–max 1890.1–2125.2, biên độ 235.1 (11.6% trung bình). Recall nằm trong [0.9202, 0.9202]. Quy tắc thận trọng trong bài: chênh lệch QPS dưới **243.1** chưa đủ thuyết phục; vượt mức đó cũng chỉ là ứng viên cho đo xen kẽ nhiều lần, không phải kiểm định thống kê từ n=3. Phân biệt biến thiên tải trên cùng index với ngẫu nhiên do build lại HNSW ở B3.
-
-**B3. Recall và nghiệp vụ trên PaySim.** Với cấu hình build lặp, recall/fill/catch/AUC là trung bình các lần; p99 là khoảng min–max. Tất cả dòng dẫn trong cột cuối thuộc `results/fraud.csv`.
-
-| index/build | search | n | recall | fill | catch@1% | AUC | p99 ms | dòng |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| none | exact | 1 | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 21.467–21.467 | L2 |
-| hnsw m=16,ef_construction=64 | hnsw.ef_search=5 | 3 | 0.4785 | 0.5006 | 0.8741 | 0.9632 | 1.336–1.611 | L3, L12, L21 |
-| hnsw m=16,ef_construction=64 | hnsw.ef_search=40 | 3 | 0.9653 | 1.0000 | 0.8842 | 0.9780 | 1.653–2.474 | L6, L15, L24 |
-| hnsw m=4,ef_construction=16 | hnsw.ef_search=5 | 3 | 0.4148 | 0.5005 | 0.8325 | 0.9512 | 1.219–1.654 | L8, L17, L26 |
-| hnsw m=4,ef_construction=16 | hnsw.ef_search=40 | 3 | 0.7647 | 1.0000 | 0.8725 | 0.9737 | 1.156–2.378 | L11, L20, L29 |
-| ivfflat lists=265 | ivfflat.probes=1 | 1 | 0.8774 | 1.0000 | 0.8893 | 0.9764 | 1.425–1.425 | L30 |
-| ivfflat lists=265 | ivfflat.probes=32 | 1 | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 5.788–5.788 | L34 |
-
-
-**B3a.** Ở m=16, ef=5, fill trung bình **0.5006**: ef nhỏ hơn k làm không đủ ứng viên, thiếu hàng không phát sinh exception. Theo dõi số hàng trả về/k, tỷ lệ truy vấn thiếu top-k, phân bố theo tenant, cùng recall trên truy vấn kiểm chuẩn; không chỉ theo dõi HTTP/SQL success.
-
-**B3b.** So với m=16/ef=40, hạ ef xuống 5 làm recall giảm **48.67 điểm %**, catch giảm **1.01 điểm %**. Giữ ef=40 nhưng đồ thị thưa m=4/ef_construction=16: recall giảm **20.05 điểm %**, catch giảm **1.18 điểm %**. Ba build cho m16/ef40 có recall 0.9527–0.9744; catch 0.8809–0.8860; m16/ef5 có recall 0.4728–0.4816; catch 0.8643–0.8856; m4/ef40 có recall 0.6835–0.8684; catch 0.8617–0.8816 (các dòng trong bảng). Không suy luận quan hệ tuyến tính từ các mức giảm này. Recall cân đều các hàng xóm; điểm fraud cân theo nghịch đảo khoảng cách, nên mất một hàng xóm gian lận rất gần có thể quan trọng hơn nhiều hàng xóm hợp lệ xa. Ef nhỏ cắt tập tìm; m nhỏ thay đổi độ kết nối và khả năng tới cụm. Đặt SLO cả recall lẫn catch@FPR; recall là kiểm soát kỹ thuật, catch/FPR mới gắn với thiệt hại nghiệp vụ. Khi chênh lệch nằm trong spread giữa các build, kết luận phải giữ ở mức chưa phân biệt được.
-
-**B3c.** Exact là mốc chất lượng, ANN mua thông lượng và khả năng mở rộng với giá sai số. Kết luận độ trễ ở A2 chỉ áp dụng 1 client và tập nhỏ; ở 100 triệu dòng, quét toàn bộ tăng băng thông và hàng đợi. Không lấy hiệu năng Cohere 768 chiều thay trực tiếp cho PaySim 10 chiều.
-
-**B3d.** Bộ nhớ cắt theo thời gian có thể không chứa các dạng gian lận mới; phân phối drift làm catch giảm dù recall so với exact trên bộ nhớ cũ vẫn tốt. Insert trong 2 giây giúp nhận hồ sơ vừa xác nhận nhưng không loại bỏ trễ gắn nhãn, drift hay thay đổi FPR. Cần đánh giá catch/FPR theo tuần trên nhãn trưởng thành, theo dõi drift và hiệu chỉnh ngưỡng; lab chưa đo tác động nhân quả của refresh lên catch. Không dùng feature số dư sau giao dịch để cải thiện giả tạo chất lượng.
-
-## Phần C: lọc theo chi nhánh và RLS
-
-Chạy `branch` hai lần; fill/recall/plan lấy lần cuối, p99 là min–max hai lần, không chọn riêng lượt nhanh. Nguồn mọi dòng: `results/branch.csv`.
-
-| branch (share) | mode | fill | recall | p99 ms | foreign | plan | dòng |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 (9.78%) | post-filter | 0.391 | 0.3633 | 1.575–3.618 | 0 | HNSW index scan | L23 |
-| 1 (9.78%) | iterative-strict | 1.0 | 0.91 | 1.791–1.896 | 0 | HNSW index scan | L24 |
-| 1 (9.78%) | iterative-relaxed | 1.0 | 0.911 | 1.778–1.843 | 0 | HNSW index scan | L25 |
-| 1 (9.78%) | exact-btree | 1.0 | 1.0 | 11.623–11.998 | 0 | btree bitmap + sort | L26 |
-| 1 (9.78%) | rls | 0.391 | 0.3633 | 4.165–4.453 | 0 | HNSW index scan | L27 |
-| 1 (9.78%) | rls-iterative | 1.0 | 0.91 | 4.918–5.241 | 0 | HNSW index scan | L28 |
-| 1 (9.78%) | qdrant | 1.0 | 1.0 | 8.730–27.088 | 0 | qdrant filtered HNSW | L29 |
-| 18 (1.04%) | post-filter | 0.045 | 0.0433 | 1.392–1.436 | 0 | HNSW index scan | L30 |
-| 18 (1.04%) | iterative-strict | 1.0 | 0.8947 | 19.829–24.809 | 0 | HNSW index scan | L31 |
-| 18 (1.04%) | iterative-relaxed | 1.0 | 0.931 | 8.115–12.598 | 0 | HNSW index scan | L32 |
-| 18 (1.04%) | exact-btree | 1.0 | 1.0 | 2.663–3.279 | 0 | btree bitmap + sort | L33 |
-| 18 (1.04%) | rls | 0.045 | 0.0433 | 4.184–4.503 | 0 | HNSW index scan | L34 |
-| 18 (1.04%) | rls-iterative | 1.0 | 0.8947 | 22.379–22.921 | 0 | HNSW index scan | L35 |
-| 18 (1.04%) | qdrant | 1.0 | 1.0 | 6.407–8.768 | 0 | qdrant payload-index scan (exact) | L36 |
-| 95 (0.20%) | post-filter | 1.0 | 1.0 | 1.138–1.306 | 0 | btree bitmap + sort | L37 |
-| 95 (0.20%) | iterative-strict | 1.0 | 1.0 | 1.152–1.743 | 0 | btree bitmap + sort | L38 |
-| 95 (0.20%) | iterative-relaxed | 1.0 | 1.0 | 1.289–1.291 | 0 | btree bitmap + sort | L39 |
-| 95 (0.20%) | exact-btree | 1.0 | 1.0 | 1.273–1.771 | 0 | btree bitmap + sort | L40 |
-| 95 (0.20%) | rls | 1.0 | 1.0 | 4.532–4.594 | 0 | btree bitmap + sort | L41 |
-| 95 (0.20%) | rls-iterative | 1.0 | 1.0 | 4.352–4.865 | 0 | btree bitmap + sort | L42 |
-| 95 (0.20%) | qdrant | 1.0 | 1.0 | 7.342–7.404 | 0 | qdrant payload-index scan (exact) | L43 |
-
-**C1.** Ước lượng độc lập thô: chi nhánh 1: 40×0.0978=3.912 ứng viên, fill xấp xỉ 0.391; đo post-filter 0.391; chi nhánh 18: 40×0.0104=0.416 ứng viên, fill xấp xỉ 0.042; đo post-filter 0.045; chi nhánh 95: 40×0.002=0.080 ứng viên, fill xấp xỉ 0.008; đo post-filter 1.0. Đây là mô hình trộn đều, không bảo đảm vì branch có tương quan với vùng feature và planner có thể chọn exact. Ở chi nhánh ~1%, RLS đo fill **0.045**, recall **0.0433** (`results/branch.csv:L34`); người dùng có thể thấy ít hơn k giao dịch hoặc danh sách trống dù request thành công. Kiểm `foreign_rows=0` vẫn đạt khi không trả dòng nào: cần kiểm đồng thời cô lập, fill và chất lượng.
-
-**C2.** Chi nhánh nhỏ nhất dùng **btree bitmap + sort**, recall **1.0** (`results/branch.csv:L37`). Nếu planner chọn btree/seq + sort thì kết quả exact trong branch, không thể gán recall tốt cho HNSW. Exact-btree ở chi nhánh ~10% có p99 **11.998 ms** ở lần cuối (`results/branch.csv:L26`). Đề xuất đo crossover theo số dòng branch: branch nhỏ dùng btree+exact; branch lớn dùng ANN có iterative scan. Chọn ngưỡng bằng p99/fill/recall dưới tải của từng nhóm, refresh khi phân phối đổi; không dùng một tỷ lệ branch cố định cho mọi quy mô.
-
-**C3.** Ở branch 18, strict có recall 0,8947, p99 19,829–24,809 ms; relaxed có recall 0,9310, p99 8,115–12,598 ms (branch.csv L31–L32, các lượt trước trong cùng bảng). Relaxed tốt hơn ở hai lượt này, nhưng không suy thành bảo đảm cho mọi branch; branch 1 chênh lệch nhỏ. Strict giữ thứ tự khoảng cách khi quét; relaxed cho phép lệch để giảm công việc, cần `WITH c AS MATERIALIZED (...) SELECT ... ORDER BY d+0`. Bỏ sort ngoài có thể làm top-k/score bị tiêu thụ theo thứ tự sai. Đủ fill chưa bảo đảm đủ recall; giới hạn tuple quét vẫn có thể làm mất hàng xóm.
-
-**C4. Tám phép thử.** Nguồn: [`leak-20261207-173333.json`](../results/leak-20261207-173333.json); số thứ tự bên dưới là phần tử JSON (đánh số từ 1).
-
-| # | phép thử | visible | foreign | đúng kỳ vọng |
+| lượt | recall | QPS | p99 ms | sweep L |
 | --- | --- | --- | --- | --- |
-| 1 | analyst + SET LOCAL branch | 1864 | 0 | True |
-| 2 | analyst, quên đặt branch | 0 | 0 | True |
-| 3 | pool: request trước SET (session), request sau quên | 17605 | 17605 | True |
-| 4 | view của superuser (security_invoker=false) | 180000 | 178136 | True |
-| 5 | view security_invoker=true | 1864 | 0 | True |
-| 6 | hàm SECURITY DEFINER (top-k) | 10 | 8 | True |
-| 7 | hàm SECURITY INVOKER (top-k) | 2 | 0 | True |
-| 8 | role BYPASSRLS (etl_job) | 180000 | 178136 | True |
+| 1 | 0.9202 | 2125.2 | 23.85 | 41 |
+| 2 | 0.9202 | 1890.1 | 26.85 | 42 |
+| 3 | 0.9202 | 2061.1 | 19.81 | 43 |
 
-Các phép thử cố ý không an toàn phải thấy dữ liệu branch khác; `pass=true` nghĩa là tái hiện đúng kỳ vọng, không có nghĩa tất cả đường truy cập đều an toàn. Khắc phục và CI cho bốn đường lách:
+QPS trung bình 2025.5, SD mẫu 121.5, biên độ 235.1 (11.6%). Quy tắc thận trọng: chênh dưới max(biên độ, 2×SD) = **243.1 QPS** chưa đáng tin; n=3 chưa là kiểm định. Recall cùng index ổn định 0.9202; biến thiên build được kiểm riêng ở B3.
 
-| Đường lách | Khắc phục | Kiểm thử CI |
-|---|---|---|
-| Session trong pool | Transaction + `SET LOCAL ROLE analyst`, `set_config(...,true)`; branch lấy từ danh tính đã xác thực | Cùng connection: request A xong; request B quên context phải thấy 0 dòng; B đặt context thì foreign=0 và fill đủ |
-| View owner | `security_invoker=true`; owner ứng dụng không superuser/BYPASSRLS | Role analyst query view ở A; assert foreign=0; bỏ context assert visible=0 |
-| SECURITY DEFINER | Dùng INVOKER; thu hồi quyền EXECUTE hàm đặc quyền không cần thiết | Analyst gọi hàm được cấp; assert foreign=0; audit catalog mọi hàm definer và grants |
-| BYPASSRLS | Tách role ETL, không cấp cho app; audit và giới hạn truy cập | Assert app `rolsuper=false`, `rolbypassrls=false`; không thể SET ROLE sang ETL; query A không thấy B |
+**B3. PaySim** (`results/fraud.csv`): H16=m16/ef_construction64; H4=m4/16; IVF lists265. n là số build; metric là trung bình, p99 là khoảng. Nguồn từng nhóm ở cột L.
 
-`FORCE ROW LEVEL SECURITY` áp cho owner thường, không chặn superuser/BYPASSRLS. Chính role và nguồn context là biên an toàn; cho người dùng tùy ý SET branch không phải xác thực tenant. Production phải kết nối bằng login không đặc quyền, không dùng connection superuser rồi chỉ SET ROLE như cách lab mô phỏng; RESET ROLE không được trở về superuser.
+| index/search | n | recall | fill | catch@1% | AUC | p99 ms | CSV L |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Exact | 1 | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 21.47-21.47 | 2 |
+| H16 / ef5 | 3 | 0.4785 | 0.5006 | 0.8741 | 0.9632 | 1.34-1.61 | 3/12/21 |
+| H16 / ef40 | 3 | 0.9653 | 1.0000 | 0.8842 | 0.9780 | 1.65-2.47 | 6/15/24 |
+| H4 / ef5 | 3 | 0.4148 | 0.5005 | 0.8325 | 0.9512 | 1.22-1.65 | 8/17/26 |
+| H4 / ef40 | 3 | 0.7647 | 1.0000 | 0.8725 | 0.9737 | 1.16-2.38 | 11/20/29 |
+| IVF / p1 | 1 | 0.8774 | 1.0000 | 0.8893 | 0.9764 | 1.43-1.43 | 30 |
+| IVF / p32 | 1 | 1.0000 | 1.0000 | 0.8915 | 0.9796 | 5.79-5.79 | 34 |
 
-**C5.** Các dòng Qdrant trong bảng ghi rõ payload-index scan exact hay filtered HNSW theo branch. Ngưỡng lab `100 KB/(10×4 B)` khoảng 2.560 vector: ít điểm khớp thì quét payload index, nhiều hơn thì duyệt HNSW có filter. Cùng nguyên tắc với C2: chọn theo chi phí tập ứng viên. Đặt Qdrant trong mạng riêng chỉ gateway truy cập; gateway xác thực JWT, suy branch từ claim đã kiểm chứng, tự gắn filter bắt buộc và từ chối request thiếu quyền. Không tin branch do client truyền; kiểm cả search, scroll và export. Giá là thêm hop, gateway thành thành phần phải scale/audit, phải kiểm các đường quản trị đi vòng. Collection riêng tăng cách ly nhưng tăng chi phí vận hành; payload index phải tạo trước ingest.
+**B3a.** Ef5<k10 gây fill 0.5006 mà không exception; giám sát returned/k, tỷ lệ thiếu top-k theo tenant, recall kiểm chuẩn và catch/FPR, không chỉ SQL/HTTP thành công. **B3b.** So H16/ef40, ef5 làm recall giảm 48.67 điểm %, catch chỉ giảm 1.01; H4/ef40 giảm lần lượt 20.05 và 1.18. Recall H4/ef40 qua build 0.6835-0.8684; catch 0.8617-0.8816, nên khác biệt nhỏ chưa vượt spread. Recall cân đều hàng xóm; score cân theo 1/(distance+0,001), mất fraud rất gần có thể quan trọng hơn nhiều hàng xóm xa. Ef cắt tập tìm; m làm đổi kết nối. Đặt SLO cả recall và catch@FPR.
 
-## Phần D: cuộc đua giờ cao điểm
+**B3c-d.** ANN mua throughput/quy mô, đổi sai số; dùng ngoại suy A2 cho 100 triệu hàng, không lấy Cohere 768 chiều thay PaySim 10 chiều. Bộ nhớ cũ có thể bỏ lỡ dạng fraud mới dù recall trên bộ nhớ ấy tốt. Tỷ lệ fraud PaySim theo tuần 0→4 tăng 0.00225→0.02815 (bank-prepare.json). Cần catch/FPR theo tuần, nhãn trưởng thành và giám sát drift; insert trong 2 giây không giải quyết trễ nhãn. Không dùng feature sau giao dịch.
 
-Cấu hình nộp: `{"team": "2A202603555", "engine": "pg-vchordrq", "opt": "lists=600", "set": "epsilon=1,probes=20"}`. Tinh chỉnh trên sweep 16 client: giảm epsilon xuống 0,5 làm mất recall; 0,75 cần thêm probes; tăng lists từ 300 lên 600 để thử giảm kích thước tập ứng viên. Snapshot build dùng trong B2: 29.5 s, index 404.0 MB, RAM 999.4 MB (`results/sweep.csv:L43`). Đây là cấu hình thứ tư (engine, build), khác baseline mặc định ở B1. Cấu hình được chọn sau sweep và churn; không dùng race để sweep.
+![Pareto - chỉ baseline 8 client; tinh chỉnh 16 client giữ trong CSV](../results/pareto.png)
 
-| build | search | QPS | p99 ms | recall sống | insert lag p99 s | nguồn |
-| --- | --- | --- | --- | --- | --- | --- |
-| {} | {'epsilon': '1', 'probes': '16'} | 1437.3 | 43.25 | 0.9315 | 0.197 | [churn-pg-vchordrq-20261207-173716.json](../results/churn-pg-vchordrq-20261207-173716.json) |
-| {'lists': '600'} | {'epsilon': '1', 'probes': '20'} | 2175.4 | 19.34 | 0.9197 | 0.093 | [churn-pg-vchordrq-20261207-174449.json](../results/churn-pg-vchordrq-20261207-174449.json) |
+## Phần C: lọc chi nhánh và RLS
 
-Lượt churn đầu trượt p99 dù đủ ghi và chất lượng; lượt sau cho cơ sở chạy race. `n_live_tup`/`n_dead_tup` trong stats là ước lượng thống kê, không thay count chính xác hay ground truth tập sống. Dữ liệu được CLI restore về tập base sau mỗi lượt.
+Nguồn `results/branch.csv`: chạy hai lần; fill/recall/plan lần cuối, p99 min-max hai lượt. PF=post-filter, IS=strict, IR=relaxed, EX=exact-btree, RI=RLS iterative, QD=Qdrant. Mọi foreign_rows bằng 0.
 
-**Đủ 3/3 lượt chính thức**, cùng engine/opt/set; không chạy thêm. Lượt 1 có tác vụ vẽ ảnh trên host trong vài giây đầu, có thể gây nhiễu; giữ nguyên kết quả. Lượt 2 không chạy tác vụ phụ. Trước lượt 3 build lại cùng `lists=600` để gần cách replay của giảng viên; recall thay đổi nhẹ sau rebuild, vẫn đạt ngưỡng. Không đủ bằng chứng quy nguyên nhân chậm cho plotting, tombstone hay tải p143. Cả ba trượt p99; lượt nhanh nhất chưa phải lượt đạt SLO.
+| CN/share | mode | fill | recall | p99 ms | foreign | plan | L |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 / 9.78% | PF | 0.391 | 0.3633 | 1.57-3.62 | 0 | HNSW | 23 |
+| 1 / 9.78% | IS | 1.0 | 0.91 | 1.79-1.90 | 0 | HNSW | 24 |
+| 1 / 9.78% | IR | 1.0 | 0.911 | 1.78-1.84 | 0 | HNSW | 25 |
+| 1 / 9.78% | EX | 1.0 | 1.0 | 11.62-12.00 | 0 | btree+sort | 26 |
+| 1 / 9.78% | RLS | 0.391 | 0.3633 | 4.17-4.45 | 0 | HNSW | 27 |
+| 1 / 9.78% | RI | 1.0 | 0.91 | 4.92-5.24 | 0 | HNSW | 28 |
+| 1 / 9.78% | QD | 1.0 | 1.0 | 8.73-27.09 | 0 | QD ANN | 29 |
+| 18 / 1.04% | PF | 0.045 | 0.0433 | 1.39-1.44 | 0 | HNSW | 30 |
+| 18 / 1.04% | IS | 1.0 | 0.8947 | 19.83-24.81 | 0 | HNSW | 31 |
+| 18 / 1.04% | IR | 1.0 | 0.931 | 8.12-12.60 | 0 | HNSW | 32 |
+| 18 / 1.04% | EX | 1.0 | 1.0 | 2.66-3.28 | 0 | btree+sort | 33 |
+| 18 / 1.04% | RLS | 0.045 | 0.0433 | 4.18-4.50 | 0 | HNSW | 34 |
+| 18 / 1.04% | RI | 1.0 | 0.8947 | 22.38-22.92 | 0 | HNSW | 35 |
+| 18 / 1.04% | QD | 1.0 | 1.0 | 6.41-8.77 | 0 | QD exact | 36 |
+| 95 / 0.20% | PF | 1.0 | 1.0 | 1.14-1.31 | 0 | btree+sort | 37 |
+| 95 / 0.20% | IS | 1.0 | 1.0 | 1.15-1.74 | 0 | btree+sort | 38 |
+| 95 / 0.20% | IR | 1.0 | 1.0 | 1.29-1.29 | 0 | btree+sort | 39 |
+| 95 / 0.20% | EX | 1.0 | 1.0 | 1.27-1.77 | 0 | btree+sort | 40 |
+| 95 / 0.20% | RLS | 1.0 | 1.0 | 4.53-4.59 | 0 | btree+sort | 41 |
+| 95 / 0.20% | RI | 1.0 | 1.0 | 4.35-4.87 | 0 | btree+sort | 42 |
+| 95 / 0.20% | QD | 1.0 | 1.0 | 7.34-7.40 | 0 | QD exact | 43 |
 
-| lượt | QPS | p99 ms | recall | insert lag p99 s | SLO | leaderboard.csv |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1724.8 | 33.92 | 0.9197 | 0.112 | False | L2 |
-| 2 | 1771.0 | 33.36 | 0.9197 | 0.124 | False | L3 |
-| 3 | 1513.5 | 42.36 | 0.9236 | 1.633 | False | L4 |
+**C1-C2.** Mô hình trộn đều dự đoán 40×share ứng viên, fill=min(1,4×share): CN1 dự đoán 0,391/đo 0,391; CN18 0,042/0,045; CN95 0,008/1. CN95 dùng btree+sort nên exact, không phải HNSW cải thiện kỳ diệu. Ở CN18, RLS chỉ fill 0,045/recall 0,0433: người dùng thường thấy thiếu hoặc trống; 0 dòng lạ không đủ chứng minh hoạt động đúng. Exact-btree CN1 p99 11,623-11,998 ms; CN18 2,663-3,279 ms. Chọn exact cho branch nhỏ, ANN iterative cho branch lớn; đo crossover theo số dòng và p99/recall/fill, không cố định theo tỷ lệ ở mọi quy mô.
 
-Lượt được chọn: `results/leaderboard.csv:L3` và [`race-2A202603555-pg-vchordrq-20261207-174845.json`](../results/race-2A202603555-pg-vchordrq-20261207-174845.json). **Chưa đạt SLO tổng hợp; điểm race bằng 0. Không coi cấu hình này đã đủ điều kiện production.**
+**C3.** CN18 strict recall 0,8947/p99 19,829-24,809; relaxed 0,9310/8,115-12,598 ms. Strict giữ thứ tự khi quét; relaxed cho lệch để bớt công việc, cần CTE MATERIALIZED rồi ORDER BY d+0 ở ngoài; bỏ sort có thể tiêu thụ top-k sai thứ tự. Đủ fill vẫn có thể thiếu recall do giới hạn quét. CN1 chênh nhỏ, không khái quát tốc độ từ hai lượt.
 
-| chỉ số | kết quả | đạt |
+**C4. Tám probe** ([JSON gốc](../results/leak-20261207-173333.json), thứ tự phần tử từ 1):
+
+| # / probe | visible | foreign | ý nghĩa |
+| --- | --- | --- | --- |
+| 1 / Analyst + LOCAL | 1864 | 0 | Không rò |
+| 2 / Thiếu context | 0 | 0 | Không rò |
+| 3 / Pool dùng SET session | 17605 | 17605 | Rò có chủ đích |
+| 4 / View owner | 180000 | 178136 | Rò có chủ đích |
+| 5 / View invoker | 1864 | 0 | Không rò |
+| 6 / Hàm definer | 10 | 8 | Rò có chủ đích |
+| 7 / Hàm invoker | 2 | 0 | Không rò |
+| 8 / Role BYPASSRLS | 180000 | 178136 | Rò có chủ đích |
+
+Pass=true là tái hiện đúng kỳ vọng, không phải cả tám đường đều an toàn. Bốn biện pháp và CI:
+
+| Đường lách | Sửa | CI tự động cần assert |
 | --- | --- | --- |
-| recall@10 sau churn | 0.9197 | True |
-| p99 ms | 33.36 | False |
-| insert lag p99 s | 0.124 | True |
-| ghost hits | 0 | True |
-| errors | 0 | True |
-| write ratio | 0.996 | True |
+| Pool | Transaction + SET LOCAL; branch từ danh tính | Mượn lại connection; thiếu context→0; B chỉ thấy B, fill đủ |
+| View owner | security_invoker=true; owner ít quyền | Analyst query view: foreign=0; thiếu context→0 |
+| Definer | INVOKER; thu hồi EXECUTE đặc quyền | Gọi hàm bằng app: foreign=0; audit definer/grants |
+| BYPASSRLS | Tách ETL khỏi app, audit | App không superuser/bypass; không SET ROLE sang ETL |
 
-QPS **1771.0**, điểm **0.0**; erasure lag p99 **0.117 s** (nguồn cùng JSON/CSV trên). Insert lag ở đây là trễ từ lịch đến lúc commit/API trả về theo `bench.write_lag`; không có probe riêng đo từng vector mới thực sự xuất hiện trong mọi truy vấn. Không đồng nhất nó với chứng nhận độ tươi end-to-end.
+FORCE không chặn superuser/BYPASSRLS. App phải login ít quyền, RESET ROLE không trở về superuser; context tenant không do client tự SET. **C5.** QD CN18/95 dùng payload-index exact; CN1 filtered HNSW (recall=1 trên mẫu không biến ANN thành exact). Ngưỡng 100 KB/(10×4 B)≈2.560 vector, cùng nguyên tắc crossover C2. Tạo payload index trước ingest; gateway trong mạng riêng xác thực JWT, suy branch từ claim, bắt buộc filter cho search/scroll/export. Giá: thêm hop, scale/audit gateway, chặn đường quản trị đi vòng; collection riêng tăng cô lập và công vận hành.
 
-Năm lý do gắn với A–C:
+## Phần D: tải đọc, ghi, xóa và race
 
-1. Ramp HNSW tại 16 client vượt 25 ms (`ramp.csv`, bảng A3), nên không chọn chỉ theo tốc độ 1 client.
-2. `pg-vchordrq epsilon=1,probes=20` đạt recall **0.9202**, QPS **2061.1**, p99 **19.81 ms** trong sweep (`results/sweep.csv:L43`); đó là read-only 16 client, chỉ để chọn ứng viên trước tải hỗn hợp.
-3. B2 ghi spread QPS **235.1**, nên không hứa thứ hạng từ một lượt nhanh. SLO race phải đánh giá riêng, không suy từ sweep read-only dù cùng 16 client.
-4. PaySim HNSW mặc định/ef40 có catch **0.886** (`results/fraud.csv:L24`), cho thấy phải kiểm chất lượng nghiệp vụ bên cạnh recall. Đây là engine trên bảng PaySim riêng, không phải catch của `pg-vchordrq` trên Cohere.
-5. Chi nhánh ~1% ở RLS có fill **0.045** (`results/branch.csv:L34`), nên dù race không đo tenant leak, triển khai vẫn cần RLS/iterative hoặc exact trong branch và bộ CI ở C4.
+Cấu hình nộp: **pg-vchordrq**, opt **lists=600**, set **epsilon=1,probes=20**, team **2A202603555**. Khớp ba dòng leaderboard và race-config.json. Tinh chỉnh giảm epsilon=0,5 mất recall; 0,75 cần thêm probes; tăng lists để giảm số ứng viên/cụm. Snapshot B2: build 29,5 s/index 404 MB/RAM 999,4 MB (`sweep:L43`). Đây là profile thứ tư; không so ngang QPS 16 client với baseline 8 client.
 
-**Đối chứng khi tạm dừng p143 (bổ sung sau khi học viên cho phép).** Từ 18:13:25 đến 18:16:36 ICT, chỉ hai container lab chạy. Giữ CPU/RAM theo compose, build mới cùng `lists=600`, ba sweep read-only với 16 client và `epsilon=1,probes=20`, rồi churn 60 giây. Đây là index mới cùng tham số, không phải cùng một instance index của B2. Các phép đo ban đầu và ba race không thay đổi.
+**Churn trước race:** lists 300/epsilon 1/probes 16 đạt 1.437,3 QPS, p99 43,25 ms, recall 0,9315; lists 600/probes 20 đạt 2.175,4 QPS, p99 19,34 ms, recall 0,9197. Nguồn [lượt đầu](../results/churn-pg-vchordrq-20261207-173716.json), [lượt sau](../results/churn-pg-vchordrq-20261207-174449.json). Lượt sau là cơ sở chọn race, không chứng nhận ổn định.
 
-| lượt | recall | QPS | p99 ms | sweep.csv |
-|---|---|---|---|---|
-| 1 | 0.9236 | 1629.9 | 39.19 | L44 |
-| 2 | 0.9236 | 1874.2 | 26.56 | L45 |
-| 3 | 0.9236 | 1895.0 | 28.38 | L46 |
+**Ba lượt chính thức**, nguồn `results/leaderboard.csv`:
 
-Churn không có tải p143: **1896.8 QPS**, p99 **28.57 ms**, recall sống **0.9236**, insert lag p99 **0.142 s**, erasure lag p99 **0.136 s**, ghost **0**, errors **0**, write ratio **0.9958**; chưa đạt các tiêu chí: p99. Nguồn: [churn-pg-vchordrq-20261207-181636.json](../results/churn-pg-vchordrq-20261207-181636.json). Đánh giá dùng giá trị chưa làm tròn theo sáu ngưỡng của lab. Đây là **churn bổ sung, không phải race thứ tư**, không thay điểm race bằng điểm tập dượt.
+| lượt | QPS | p99 ms | recall | insert lag p99 s | SLO | L |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1724.8 | 33.92 | 0.9197 | 0.112 | False | 2 |
+| 2 | 1771.0 | 33.36 | 0.9197 | 0.124 | False | 3 |
+| 3 | 1513.5 | 42.36 | 0.9236 | 1.633 | False | 4 |
 
-Ba sweep mới vẫn vượt 25 ms. Tắt p143 chưa đủ để bảo đảm SLO; khác biệt thời điểm, trạng thái host và rebuild còn là yếu tố nhiễu, nên không quy toàn bộ độ trễ trước đó cho p143. Đã bật lại đủ chín container vốn chạy, kiểm lại các healthcheck từng healthy đều trở lại healthy; không thay cấu hình hay dữ liệu p143.
+Lượt1 có tải vẽ ảnh phụ trong vài giây đầu; lượt 2 không có tác vụ phụ; trước lượt 3 rebuild cùng opt để gần replay giảng viên. Không đủ bằng chứng quy nguyên nhân chậm cho plotting, tombstone hay p143. Giữ nguyên cả ba, không chạy lượt 4.
+
+**Lượt tốt nhất (L3):** [JSON race](../results/race-2A202603555-pg-vchordrq-20261207-174845.json). Recall **0.9197** đạt ≥0,90; p99 **33.36 ms** trượt ≤25; insert lag **0.124 s** đạt ≤2; ghost **0**, errors **0**, write ratio **0.996** đạt ≥0,95. QPS **1771.0**, điểm race **0**; erasure lag p99 **0.117 s**. Không đồng nhất điểm QPS=0 với toàn bộ 30 điểm D; điểm cuối theo rubric/replay. Write lag là trễ lịch đến commit/API trả về, chưa có probe riêng xác nhận từng vector mới tra được mọi nơi. Stats live/dead là ước lượng; không thay count/tập sống.
+
+**Năm lý do gắn A-C:**
+
+1. A3: HNSW ở 16 client p99 62,2 ms (`ramp:L6`), không chọn theo 1 client.
+2. B2: điểm chọn recall 0,9202/p99 19,81/QPS 2061,1 (`sweep:L43`); read-only chỉ sàng ứng viên, phải đo ghi/xóa.
+3. B2: spread 235,1 QPS, không hứa thứ hạng từ một lượt nhanh; cần biên an toàn.
+4. B3: catch H16/ef40 0,886 (`fraud:L24`) buộc giữ chỉ số nghiệp vụ; đó không phải catch VectorChord/Cohere.
+5. C1: RLS CN18 fill 0,045 (`branch:L34`), nên race không đo tenant leak vẫn cần RLS/exact/iterative và CI.
+
+**Đối chứng p143:** 18:13:25-18:16:36 ICT, tắt đúng 9 container p143, chỉ hai lab chạy; rebuild cùng opt. Nguồn sweep L44-L46:
+
+| lượt | recall | QPS | p99 ms |
+| --- | --- | --- | --- |
+| 1 | 0.9236 | 1629.9 | 39.19 |
+| 2 | 0.9236 | 1874.2 | 26.56 |
+| 3 | 0.9236 | 1895.0 | 28.38 |
+
+Churn [không p143](../results/churn-pg-vchordrq-20261207-181636.json): QPS **1896.8**, p99 **28.57 ms**, recall **0.9236**, insert/erasure lag p99 **0,142/0,136 s**, ghost/errors 0, write ratio 0,9958: vẫn trượt p99. Đây không phải race thứ 4. Thời điểm/host/rebuild khác nhau nên không suy nhân quả đơn nhất. Đã bật lại đủ 9, healthcheck trở lại healthy; dữ liệu lab restore đủ 95.000 id 0-94.999.
 
 ## Phần E: memo kiến trúc cho hội đồng rủi ro
 
@@ -213,27 +181,6 @@ Ba sweep mới vẫn vượt 25 ms. Tắt p143 chưa đủ để bảo đảm SL
 
 ## Ghi chú dùng AI
 
-OpenAI Codex thực hiện chuẩn bị môi trường, chạy CLI gốc, tổng hợp CSV/JSON, lựa chọn thử nghiệm/cấu hình và soạn toàn bộ bản báo cáo theo yêu cầu học viên. Không coi phần diễn giải là học viên tự viết. Đã đối chiếu số liệu bằng tệp kết quả, kiểm checksum dữ liệu, kiểm frozen và chạy labkit; không sửa tay kết quả. Các con số ngân sách, sizing tuyến tính, headroom và rollback được đánh dấu là ước lượng/thiết kế. Tính đúng đắn pháp lý và mức độ hiểu của người nộp không được labkit chứng nhận.
+OpenAI Codex chuẩn bị môi trường, chạy CLI, tổng hợp số đo, chọn thử nghiệm/cấu hình và soạn toàn bộ báo cáo theo yêu cầu học viên; không coi diễn giải là học viên tự viết. Kiểm bằng CSV/JSON, checksum, frozen và labkit. Ngân sách, ngoại suy, headroom và mục tiêu rollback là giả định thiết kế. PDF cùng nội dung Markdown, chia A-E thành 5 trang; memo ở trang5. Đầu ra bank-prepare.json là stdout nguyên gốc của CLI.
 
-**Tái lập:** `.venv/Scripts/python.exe` với `PYTHONUTF8=1`, `PGHOSTADDR=127.0.0.1`; `prepare`, `bank-prepare`; build/sweep lần lượt `pg-hnsw`, `pg-vchordrq`, `qd-int8`; ramp HNSW ef40; fraud exact, HNSW m16/64 và m4/16 mỗi cấu hình ba build, IVFFlat lists265; branch hai lần, leak; sweep lặp điểm ở B2; churn 16 client trước race theo cấu hình JSON; plot, leaderboard và `python -m labkit`. Chi tiết tham số/thời điểm có ở cột build/params/setting/ts trong các CSV. Giảng viên cần build lại engine đúng `race-config.json` trước replay vì mỗi họ chỉ giữ một index đang hoạt động.
-
-**Tái tạo ảnh trên cgroup v1:** `lab.py plot` gốc đã sinh Pareto rồi lỗi `TypeError` khi so cột throttling trống với số. Hai ảnh cuối được sinh bằng chính `lab.cmd_plot`, qua bộ đọc chỉ dành cho vẽ bên dưới: chuyển ô CPU thiếu thành NaN, lọc baseline c=8 cho Pareto. Không sửa CSV, không điền CPU=0, không thay benchmark hoặc tệp frozen. Chạy đoạn này bằng Python trong venv ở gốc repo:
-
-```python
-from pathlib import Path
-import pandas as pd
-import lab
-original = pd.read_csv
-def plot_read(*args, **kwargs):
-    frame = original(*args, **kwargs)
-    if Path(args[0]).name == 'sweep.csv':
-        frame = frame[frame['conc'] == 8].copy()
-    if 'throttled_pct' in frame:
-        frame['throttled_pct'] = pd.to_numeric(frame['throttled_pct'], errors='coerce')
-    return frame
-pd.read_csv = plot_read
-try:
-    lab.cmd_plot(None)
-finally:
-    pd.read_csv = original
-```
+**Tái lập/giới hạn:** tham số/thời điểm ở CSV/JSON; build đúng race-config trước replay. Plot gốc lỗi với throttling trống: chỉ khi vẽ chuyển cột ấy thành NaN và lọc c=8 cho Pareto; không sửa CSV/điền CPU0/đổi đo. [Đoạn tái tạo ảnh và bản diễn giải dài](https://github.com/nbquang04/K5-L3L4-Track2-DAY21-NguyenBaQuang-2A202603555-VectorFeatureMemory/blob/38fe30373d1e9cc09fe415c79dc991effe74b4e3/submission/REPORT.md#ghi-chú-dùng-ai). PDF không chứng nhận điểm nội dung hay tuân thủ production.
